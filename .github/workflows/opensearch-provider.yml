@@ -1,0 +1,67 @@
+name: OpenSearch provider security
+on:
+  pull_request:
+    paths:
+      - .github/workflows/opensearch-provider.yml
+      - amplify.yml
+      - package-lock.json
+      - scripts/pin-opensearch-dependencies*.mjs
+permissions:
+  contents: read
+
+jobs:
+  provider:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+          sparse-checkout-cone-mode: false
+          sparse-checkout: |
+            /package-lock.json
+            /scripts/pin-opensearch-dependencies*.mjs
+      - name: Check installer patch
+        run: node --test scripts/pin-opensearch-dependencies.test.mjs
+      - name: Extract the provider from the locked CDK package
+        run: |
+          package=node_modules/@cdklabs/generative-ai-cdk-constructs
+          metadata=$(jq -c --arg key "$package" '.packages[$key]' package-lock.json)
+          version=$(jq -er .version <<< "$metadata")
+          tarball=$(npm pack --ignore-scripts --silent "@cdklabs/generative-ai-cdk-constructs@$version")
+          test "sha512-$(openssl dgst -sha512 -binary "$tarball" | openssl base64 -A)" = "$(jq -er .integrity <<< "$metadata")"
+          mkdir -p "$package"
+          tar -xzf "$tarball" --strip-components=1 -C "$package" package/lambda/opensearch-serverless-custom-resources
+          node scripts/pin-opensearch-dependencies.mjs
+      - name: Build and zip the Lambda asset
+        run: |
+          docker build -t provider-check node_modules/@cdklabs/generative-ai-cdk-constructs/lambda/opensearch-serverless-custom-resources
+          container=$(docker create provider-check)
+          docker cp "$container:/asset" asset
+          (cd asset && zip -q -r ../provider.zip .)
+          sha256sum provider.zip
+      - name: Verify bundled versions and audit public dependencies
+        run: |
+          python3 - <<'PY'
+          from email.parser import BytesHeaderParser
+          from pathlib import Path
+          from zipfile import ZipFile
+
+          versions = {}
+          with ZipFile("provider.zip") as archive:
+              for name in archive.namelist():
+                  if not name.endswith(".dist-info/METADATA"):
+                      continue
+                  metadata = BytesHeaderParser().parsebytes(archive.read(name))
+                  key = metadata["Name"].lower().replace("_", "-")
+                  if key in versions:
+                      raise ValueError("Duplicate package " + key)
+                  versions[key] = metadata["Version"]
+          for name, expected in {"certifi": "2026.10.18", "idna": "3.15", "requests": "2.33.0", "urllib3": "2.8.0"}.items():
+              print(name, versions[name])
+              if versions[name] != expected:
+                  raise ValueError("Unexpected version of " + name)
+          del versions["custom-resources"]
+          Path("public-deps.txt").write_text("".join(f"{name}=={version}\n" for name, version in sorted(versions.items())))
+          PY
+          pipx run --spec pip-audit pip-audit --strict --no-deps --disable-pip -r public-deps.txt
